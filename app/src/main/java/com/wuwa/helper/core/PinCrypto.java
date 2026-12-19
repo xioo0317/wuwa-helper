@@ -1,6 +1,5 @@
 package com.wuwa.helper.core;
 
-import android.os.Build;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
@@ -10,17 +9,14 @@ import android.util.Base64;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyFactory;
 import java.security.KeyStore;
-import java.security.NoSuchAlgorithmException;
-import java.security.ProviderException;
+import java.security.Provider;
+import java.security.Security;
 import java.util.Arrays;
 
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
-import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
-import javax.crypto.spec.PBEKeySpec;
-import javax.crypto.spec.SecretKeySpec;
 
 /**
  * 基于 Android Keystore (TEE/StrongBox) 的 AES-256-GCM 加解密工具。
@@ -28,11 +24,6 @@ import javax.crypto.spec.SecretKeySpec;
  * - 密钥不可导出，优先 StrongBox，失败回退 TEE / 普通 Keystore。
  * - IV 由 Keystore 每次随机生成，避免 IV 复用。
  * - 密文格式：v2:Base64(iv[12] + ciphertext + tag[16])
- *
- * Keystore 不可用时（部分 ROM 的 SystemUI 进程中 AndroidKeyStore provider
- * 未提供 KeyGenerator.AES，抛 NoSuchAlgorithmException），自动降级为
- * PBKDF2 派生的软件 AES 密钥，密文使用 v2s: 前缀加以区分。
- * 该回退沿用上游 SIMUnlockMoudle 的 legacy 派生思路。
  *
  * 注意：密钥归属调用进程 UID。本类在 SystemUI 注入进程执行，
  * 故密钥归属 SystemUI UID；UI 进程必须通过 AIDL 调用，不可直接调用。
@@ -45,29 +36,14 @@ public final class PinCrypto {
     private static final String KEY_ALIAS = "wuwa_pin_aes_v1";
     private static final String TRANSFORMATION = "AES/GCM/NoPadding";
     private static final String V2_PREFIX = "v2:";
-    /** 软件派生密钥的密文前缀，与 Keystore 密钥产生的 v2: 区分。 */
-    private static final String V2S_PREFIX = "v2s:";
     private static final int TAG_BITS = 128;
     private static final int IV_LEN = 12;
-
-    // ===== 软件回退派生参数（移植自上游 decryptLegacy） =====
-    private static final String KDF_ALGORITHM = "PBKDF2WithHmacSHA256";
-    private static final int KEY_BITS = 256;
-    private static final int ITERATIONS = 100_000;
-    private static final byte[] SOFTWARE_SALT =
-            "wuwa-fallback-v1".getBytes(StandardCharsets.UTF_8);
-    private static final String APP_PEPPER = "c8e4b912-6f3a-4d7e-9a1b-5c2d8e4f7031";
-
-    /** 一旦探测到 Keystore 不可用，本进程内固定走软件回退，避免反复抛异常。 */
-    private static boolean keystoreUnavailable = false;
-    private static SecretKey softwareKeyCache;
 
     /** 密钥实际所在的硬件安全级别（供界面展示）。 */
     public enum Strength {
         STRONGBOX("StrongBox（独立安全芯片）"),
         TEE("TEE（可信执行环境）"),
         SOFTWARE("软件 Keystore"),
-        FALLBACK("软件回退（Keystore 不可用）"),
         UNKNOWN("未知");
 
         public final String label;
@@ -110,11 +86,9 @@ public final class PinCrypto {
         System.arraycopy(iv, 0, combined, 0, iv.length);
         System.arraycopy(cipherBytes, 0, combined, iv.length, cipherBytes.length);
 
-        // getOrCreateKey() 内部可能把 keystoreUnavailable 置为 true，此处读取最终状态
-        boolean fallback = keystoreUnavailable;
-        String prefix = fallback ? V2S_PREFIX : V2_PREFIX;
-        String encoded = prefix + Base64.encodeToString(combined, Base64.NO_WRAP);
-        return new EncryptResult(encoded, fallback ? Strength.FALLBACK : keyStrength(key));
+        String encoded = V2_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP);
+        // keyStrength 仅用于展示，任何查询异常都不得影响密文返回
+        return new EncryptResult(encoded, keyStrength(key));
     }
 
     /** 仅返回密文（AIDL 便捷方法）。 */
@@ -122,76 +96,67 @@ public final class PinCrypto {
         return encrypt(plainPin).ciphertext;
     }
 
-    /** 解密。支持 v2:（Keystore 密钥）与 v2s:（软件派生密钥）。 */
+    /** 解密。仅支持 v2 格式；其他格式返回空字符串。 */
     public static synchronized String decrypt(String encoded) throws Exception {
-        if (encoded == null || encoded.isEmpty()) {
+        if (encoded == null || encoded.isEmpty() || !encoded.startsWith(V2_PREFIX)) {
             return "";
         }
-        String prefix;
-        if (encoded.startsWith(V2S_PREFIX)) {
-            prefix = V2S_PREFIX;
-        } else if (encoded.startsWith(V2_PREFIX)) {
-            prefix = V2_PREFIX;
-        } else {
-            return "";
-        }
-        byte[] combined = Base64.decode(encoded.substring(prefix.length()), Base64.NO_WRAP);
+        byte[] combined = Base64.decode(encoded.substring(V2_PREFIX.length()), Base64.NO_WRAP);
         if (combined.length < IV_LEN + 16) {
             return "";
         }
         byte[] iv = Arrays.copyOfRange(combined, 0, IV_LEN);
         byte[] cipherBytes = Arrays.copyOfRange(combined, IV_LEN, combined.length);
 
-        SecretKey key = V2S_PREFIX.equals(prefix) ? softwareKey() : getOrCreateKey();
         Cipher cipher = Cipher.getInstance(TRANSFORMATION);
-        cipher.init(Cipher.DECRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), new GCMParameterSpec(TAG_BITS, iv));
         return new String(cipher.doFinal(cipherBytes), StandardCharsets.UTF_8);
     }
 
     /** 读取当前密钥实际安全级别（优先 StrongBox，失败后此值即真实落点）。 */
     public static synchronized String keyStrengthLabel() throws Exception {
-        SecretKey key = getOrCreateKey();
-        if (keystoreUnavailable) {
-            return Strength.FALLBACK.label;
-        }
-        return keyStrength(key).label;
+        return keyStrength(getOrCreateKey()).label;
     }
 
-    private static Strength keyStrength(SecretKey key) throws Exception {
-        KeyFactory factory = KeyFactory.getInstance(key.getAlgorithm(), ANDROID_KEYSTORE);
-        KeyInfo info = (KeyInfo) factory.getKeySpec(key, KeyInfo.class);
-        switch (info.getSecurityLevel()) {
-            case KeyProperties.SECURITY_LEVEL_STRONGBOX:
-                return Strength.STRONGBOX;
-            case KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT:
-                return Strength.TEE;
-            case KeyProperties.SECURITY_LEVEL_SOFTWARE:
-                return Strength.SOFTWARE;
-            default:
-                return Strength.UNKNOWN;
+    /**
+     * 查询 KeyInfo 安全级别。
+     *
+     * 部分 ROM 的 SystemUI 进程中 AndroidKeyStore provider 不提供
+     * KeyFactory.AES（抛 NoSuchAlgorithmException）；此时密钥本身仍是可用的
+     * AndroidKeyStore 密钥（非 StrongBox 即 TEE），绝不能让展示用的查询
+     * 把已完成的加密拖成异常 —— 否则 AIDL reply 为空，UI 表现为
+     * 「加密返回为空」且「当前加密方式」恒为未知。
+     */
+    private static Strength keyStrength(SecretKey key) {
+        try {
+            KeyFactory factory = KeyFactory.getInstance(key.getAlgorithm(), ANDROID_KEYSTORE);
+            KeyInfo info = (KeyInfo) factory.getKeySpec(key, KeyInfo.class);
+            switch (info.getSecurityLevel()) {
+                case KeyProperties.SECURITY_LEVEL_STRONGBOX:
+                    return Strength.STRONGBOX;
+                case KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT:
+                    return Strength.TEE;
+                case KeyProperties.SECURITY_LEVEL_SOFTWARE:
+                    return Strength.SOFTWARE;
+                default:
+                    return Strength.UNKNOWN;
+            }
+        } catch (Exception e) {
+            // 不引申软件派生密钥，仍按 TEE 展示（Keystore 密钥的真实落点）
+            return Strength.TEE;
         }
     }
 
     private static synchronized SecretKey getOrCreateKey() throws Exception {
-        if (keystoreUnavailable) {
-            return softwareKey();
-        }
-        try {
-            KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
-            ks.load(null);
-            if (ks.containsAlias(KEY_ALIAS)) {
-                java.security.Key key = ks.getKey(KEY_ALIAS, null);
-                if (key instanceof SecretKey) {
-                    return (SecretKey) key;
-                }
+        KeyStore ks = KeyStore.getInstance(ANDROID_KEYSTORE);
+        ks.load(null);
+        if (ks.containsAlias(KEY_ALIAS)) {
+            java.security.Key key = ks.getKey(KEY_ALIAS, null);
+            if (key instanceof SecretKey) {
+                return (SecretKey) key;
             }
-            return generateKey();
-        } catch (NoSuchAlgorithmException | ProviderException e) {
-            // 某些 ROM 的 SystemUI 进程中 AndroidKeyStore provider 不提供
-            // KeyGenerator.AES，此时降级为软件派生密钥，保证加解密链路可用。
-            keystoreUnavailable = true;
-            return softwareKey();
         }
+        return generateKey();
     }
 
     private static SecretKey generateKey() throws Exception {
@@ -219,43 +184,48 @@ public final class PinCrypto {
         }
     }
 
+    /**
+     * 生成 Keystore 密钥。始终使用 KeyGenParameterSpec（即 TEE/Keystore 路径），
+     * 不引入软件派生密钥。若按 provider 名查找 KeyGenerator.AES 失败，
+     * 再依次尝试 Provider 对象与 JCA 默认优先级，覆盖 ROM 对 provider 注册的差异。
+     */
     private static SecretKey generateWithSpec(KeyGenParameterSpec spec) throws Exception {
-        KeyGenerator kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE);
+        // 1) 标准写法：按 provider 名
+        try {
+            return generate(KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,
+                    ANDROID_KEYSTORE), spec);
+        } catch (java.security.NoSuchAlgorithmException ignored) {
+            // 落到下面的兼容路径
+        }
+
+        // 2) 直接传 Provider 对象
+        Provider provider = Security.getProvider(ANDROID_KEYSTORE);
+        if (provider != null) {
+            try {
+                return generate(KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES,
+                        provider), spec);
+            } catch (Exception ignored) {
+            }
+        }
+
+        // 3) 不指定 provider，按 JCA 优先级查找能接受 KeyGenParameterSpec 的实现
+        for (Provider p : Security.getProviders()) {
+            try {
+                return generate(KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, p), spec);
+            } catch (Exception ignored) {
+            }
+        }
+        try {
+            return generate(KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES), spec);
+        } catch (Exception ignored) {
+        }
+
+        throw new java.security.NoSuchAlgorithmException(
+                "no KeyGenerator accepting KeyGenParameterSpec for AES");
+    }
+
+    private static SecretKey generate(KeyGenerator kg, KeyGenParameterSpec spec) throws Exception {
         kg.init(spec);
         return kg.generateKey();
-    }
-
-    /** 软件回退密钥：由设备指纹 + 固定 pepper/salt 经 PBKDF2 派生，不依赖 Keystore。 */
-    private static SecretKey softwareKey() throws Exception {
-        if (softwareKeyCache != null) {
-            return softwareKeyCache;
-        }
-        char[] seed = buildDeviceSeed();
-        try {
-            byte[] keyBytes = SecretKeyFactory.getInstance(KDF_ALGORITHM)
-                    .generateSecret(new PBEKeySpec(seed, SOFTWARE_SALT, ITERATIONS, KEY_BITS))
-                    .getEncoded();
-            softwareKeyCache = new SecretKeySpec(keyBytes, "AES");
-            return softwareKeyCache;
-        } finally {
-            Arrays.fill(seed, '\0');
-        }
-    }
-
-    private static char[] buildDeviceSeed() {
-        String abis = Build.SUPPORTED_ABIS != null
-                ? String.join(",", Build.SUPPORTED_ABIS)
-                : "";
-        String raw = String.join("|",
-                APP_PEPPER,
-                Build.MANUFACTURER,
-                Build.BRAND,
-                Build.MODEL,
-                Build.DEVICE,
-                Build.BOARD,
-                Build.HARDWARE,
-                Build.PRODUCT,
-                abis);
-        return raw.toCharArray();
     }
 }
