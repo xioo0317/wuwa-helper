@@ -38,6 +38,7 @@ android {
 
     buildFeatures {
         compose true
+        aidl true
     }
 
     compileOptions {
@@ -56,6 +57,8 @@ dependencies {
     implementation libs.androidx.ui.tooling.preview
     implementation libs.androidx.material3
     implementation libs.miuix.ui
+    compileOnly "io.github.libxposed:api:102.0.0"
+    implementation "io.github.libxposed:service:102.0.0"
     debugImplementation libs.androidx.ui.tooling
     debugImplementation libs.androidx.ui.test.manifest
 }

@@ -19,3 +19,10 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# LSPosed 模块入口与 AIDL 接口：保留以便框架反射加载
+-dontwarn io.github.libxposed.**
+-keep class com.wuwa.helper.core.WuwaCryptoModule { *; }
+-keep class com.wuwa.helper.core.IPinCryptoService { *; }
+-keep class com.wuwa.helper.core.IPinCryptoService$* { *; }
+-keep class io.github.libxposed.** { *; }
