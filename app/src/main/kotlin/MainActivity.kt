@@ -121,6 +121,7 @@ class MainActivity : ComponentActivity() {
                         hasCipher = hasCipher.value,
                         onEncrypt = { pin -> encryptPin(pin) },
                         onDecrypt = { decryptPin() },
+                        onClear = { clearSavedPin() },
                         onCapture = { captureAndSave() }
                     )
                 }
@@ -185,6 +186,31 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshCipherState() {
         hasCipher.value = securePrefs()?.getString("pin_cipher", null)?.isNotEmpty() == true
+    }
+
+    /**
+     * 删除本机保存的密码密文。
+     *
+     * 密文存在 LSPosed 的 RemotePreferences（"wuwa_secure"），不在应用自身数据目录，
+     * 卸载 APK 不会清除；control_token 保留以维持 AIDL 握手鉴权。
+     * AndroidKeyStore 中的密钥归属 SystemUI UID，本进程无权限删除，故只清密文——
+     * 密文删除后原密码即不可恢复。
+     */
+    private fun clearSavedPin(): String {
+        val prefs = securePrefs() ?: return "删除失败：LSPosed 模块未就绪"
+        return try {
+            val existed = prefs.getString("pin_cipher", null)?.isNotEmpty() == true
+            prefs.edit().remove("pin_cipher").commit()
+            refreshCipherState()
+            if (existed) {
+                "已删除本机保存的密文，原密码不可恢复。\n" +
+                        "注：SystemUI Keystore 中的密钥不会删除（应用无权限），但已无密文可解。"
+            } else {
+                "本机没有保存的密文。"
+            }
+        } catch (e: Exception) {
+            "删除失败：${e.message ?: "未知错误"}"
+        }
     }
 
     /** 加密：明文经 AIDL 传到 SystemUI 加密，密文存 RemotePreferences。返回（安全级别, 密文或错误）。 */
@@ -263,12 +289,14 @@ fun MainScreen(
     hasCipher: Boolean,
     onEncrypt: (String) -> Pair<String, String>,
     onDecrypt: () -> String,
+    onClear: () -> String,
     onCapture: () -> Unit
 ) {
     var pin by remember { mutableStateOf("") }
     var dialogTitle by remember { mutableStateOf("") }
     var dialogBody by remember { mutableStateOf("") }
     var showDialog by remember { mutableStateOf(false) }
+    var confirmClear by remember { mutableStateOf(false) }
 
     Column(
         modifier = modifier.fillMaxSize().padding(16.dp),
@@ -328,6 +356,16 @@ fun MainScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        Button(
+            onClick = { confirmClear = true },
+            modifier = Modifier.fillMaxWidth(),
+            enabled = frameworkReady && hasCipher
+        ) {
+            Text("删除本机保存")
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
         Text(text = "当前加密方式：$strengthLabel")
 
         Spacer(modifier = Modifier.height(24.dp))
@@ -351,6 +389,26 @@ fun MainScreen(
             text = { Text(dialogBody) },
             confirmButton = {
                 TextButton(onClick = { showDialog = false }) { Text("确定") }
+            }
+        )
+    }
+
+    if (confirmClear) {
+        AlertDialog(
+            onDismissRequest = { confirmClear = false },
+            title = { Text("删除本机保存的密码？") },
+            text = { Text("将删除本地保存的密文，删除后无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClear = false
+                    dialogTitle = "删除本机保存"
+                    dialogBody = onClear()
+                    pin = ""
+                    showDialog = true
+                }) { Text("删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClear = false }) { Text("取消") }
             }
         )
     }
