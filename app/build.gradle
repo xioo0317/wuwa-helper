@@ -6,7 +6,11 @@ plugins {
 
 android {
     namespace 'com.wuwa.helper'
-    compileSdk 37
+    compileSdk {
+        release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId 'com.wuwa.helper'
