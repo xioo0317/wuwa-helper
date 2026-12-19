@@ -84,6 +84,8 @@ public class WuwaCryptoModule extends XposedModule {
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private void initInSystemUi(Context context) {
         log(Log.INFO, TAG, "initInSystemUi: hook 生效，注册 AIDL 握手广播");
+        // 注入共享 prefs，供 PinCrypto 持久化密钥真实落点（StrongBox / TEE）
+        PinCrypto.setPrefs(getRemotePreferences(PREF_GROUP), context);
         initCryptoStub(context);
 
         // AIDL 握手广播：只回传 Binder，不传密码

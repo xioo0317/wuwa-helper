@@ -3,6 +3,9 @@ package com.wuwa.helper.core;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyInfo;
 import android.security.keystore.KeyProperties;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.security.keystore.StrongBoxUnavailableException;
 import android.util.Base64;
 
@@ -38,6 +41,20 @@ public final class PinCrypto {
     private static final String V2_PREFIX = "v2:";
     private static final int TAG_BITS = 128;
     private static final int IV_LEN = 12;
+
+    /** 密钥落点记录，存于 wuwa_secure RemotePreferences，供 KeyInfo 不可查时使用。 */
+    private static final String PREF_KEY_STRENGTH = "key_strength";
+    private static final String STRENGTH_STRONGBOX = "strongbox";
+    private static final String STRENGTH_TEE = "tee";
+
+    /** 由 WuwaCryptoModule 在注入 SystemUI 时注入，用于持久化密钥真实落点。 */
+    private static SharedPreferences prefs;
+    private static Context context;
+
+    public static void setPrefs(SharedPreferences p, Context ctx) {
+        prefs = p;
+        context = ctx;
+    }
 
     /** 密钥实际所在的硬件安全级别（供界面展示）。 */
     public enum Strength {
@@ -131,19 +148,76 @@ public final class PinCrypto {
         try {
             KeyFactory factory = KeyFactory.getInstance(key.getAlgorithm(), ANDROID_KEYSTORE);
             KeyInfo info = (KeyInfo) factory.getKeySpec(key, KeyInfo.class);
+            Strength result;
             switch (info.getSecurityLevel()) {
                 case KeyProperties.SECURITY_LEVEL_STRONGBOX:
-                    return Strength.STRONGBOX;
+                    result = Strength.STRONGBOX;
+                    break;
                 case KeyProperties.SECURITY_LEVEL_TRUSTED_ENVIRONMENT:
-                    return Strength.TEE;
+                    result = Strength.TEE;
+                    break;
                 case KeyProperties.SECURITY_LEVEL_SOFTWARE:
-                    return Strength.SOFTWARE;
+                    result = Strength.SOFTWARE;
+                    break;
                 default:
-                    return Strength.UNKNOWN;
+                    result = Strength.UNKNOWN;
+                    break;
             }
+            recordStrength(result);
+            return result;
         } catch (Exception e) {
-            // 不引申软件派生密钥，仍按 TEE 展示（Keystore 密钥的真实落点）
-            return Strength.TEE;
+            // KeyFactory.AES 不可用时，改用生成密钥时记录的真实落点
+            Strength recorded = recordedStrength();
+            return recorded != null ? recorded : Strength.TEE;
+        }
+    }
+
+    /** 记录密钥生成/查询得到的真实落点，持久化到 RemotePreferences。 */
+    private static void recordStrength(Strength strength) {
+        SharedPreferences p = prefs;
+        if (p == null || strength == Strength.UNKNOWN || strength == Strength.SOFTWARE) {
+            return;
+        }
+        try {
+            p.edit().putString(PREF_KEY_STRENGTH,
+                    strength == Strength.STRONGBOX ? STRENGTH_STRONGBOX : STRENGTH_TEE).commit();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static Strength recordedStrength() {
+        SharedPreferences p = prefs;
+        if (p == null) {
+            return null;
+        }
+        try {
+            String v = p.getString(PREF_KEY_STRENGTH, null);
+            if (STRENGTH_STRONGBOX.equals(v)) {
+                return Strength.STRONGBOX;
+            }
+            if (STRENGTH_TEE.equals(v)) {
+                return Strength.TEE;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /**
+     * 密钥已存在但没有落点记录（升级前生成的旧密钥）时，依据设备能力推断一次：
+     * 无 StrongBox 芯片则密钥必然不在 StrongBox，可确定记为 TEE；
+     * 有 StrongBox 芯片时无法回溯，保持无记录，避免误报 StrongBox。
+     */
+    private static void ensureStrengthRecord() {
+        if (recordedStrength() != null || context == null) {
+            return;
+        }
+        try {
+            if (!context.getPackageManager()
+                    .hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE)) {
+                recordStrength(Strength.TEE);
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -153,6 +227,7 @@ public final class PinCrypto {
         if (ks.containsAlias(KEY_ALIAS)) {
             java.security.Key key = ks.getKey(KEY_ALIAS, null);
             if (key instanceof SecretKey) {
+                ensureStrengthRecord();
                 return (SecretKey) key;
             }
         }
@@ -170,17 +245,25 @@ public final class PinCrypto {
                 .setRandomizedEncryptionRequired(true)
                 .setUserAuthenticationRequired(false);
 
-        // 优先 StrongBox，失败回退 TEE / 普通 Keystore
+        // 优先 StrongBox，失败回退 TEE / 普通 Keystore。
+        // Android 保证 setIsStrongBoxBacked(true) 成功即密钥生成于 StrongBox，
+        // 故记录分支结果即可作为 KeyInfo 不可查时的真实落点。
         try {
             builder.setIsStrongBoxBacked(true);
-            return generateWithSpec(builder.build());
+            SecretKey key = generateWithSpec(builder.build());
+            recordStrength(Strength.STRONGBOX);
+            return key;
         } catch (StrongBoxUnavailableException e) {
             builder.setIsStrongBoxBacked(false);
-            return generateWithSpec(builder.build());
+            SecretKey key = generateWithSpec(builder.build());
+            recordStrength(Strength.TEE);
+            return key;
         } catch (Exception e) {
             // 部分设备抛 ProviderException 包装 StrongBoxUnavailableException
             builder.setIsStrongBoxBacked(false);
-            return generateWithSpec(builder.build());
+            SecretKey key = generateWithSpec(builder.build());
+            recordStrength(Strength.TEE);
+            return key;
         }
     }
 
