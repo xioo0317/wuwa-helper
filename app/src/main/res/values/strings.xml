@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">鸣潮助手</string>
+    <string name="accessibility_service_label">鸣潮助手无障碍服务</string>
+    <string name="accessibility_service_description">鸣潮助手需要无障碍权限，用于界面监听与自动化辅助操作（如自动点击）。启用后可在系统无障碍设置中随时关闭。</string>
 </resources>
