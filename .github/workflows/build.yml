@@ -7,6 +7,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -26,8 +29,6 @@ jobs:
           SDKMANAGER="$(command -v sdkmanager || find /usr/local/lib/android/sdk/cmdline-tools -name sdkmanager -type f | head -1)"
           echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses > /dev/null || true
-          echo "Pre-installed platforms:"
-          ls "$ANDROID_HOME/platforms" || true
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -35,12 +36,37 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x ./gradlew
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Build signed Release APK
+        run: ./gradlew assembleRelease --stacktrace
 
-      - name: Upload Debug APK
+      - name: Verify APK signature
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          APSIGNER=$(find /usr/local/lib/android/sdk/build-tools -name apksigner | tail -1)
+          "$APSIGNER" verify --print-certs "$APK"
+          echo "Signature verified."
+
+      - name: Upload Release APK as artifact
         uses: actions/upload-artifact@v4
         with:
-          name: app-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
+          name: wuwa-helper-release
+          path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
+
+      - name: Auto publish GitHub Release
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: v1.0
+          APK: app/build/outputs/apk/release/app-release.apk
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            echo "Updated existing release $TAG"
+          else
+            gh release create "$TAG" "$APK" \
+              --title "鸣潮助手 v1.0" \
+              --notes "由 CI 自动构建的正式签名 Release 版本（固定签名）。" \
+              --target "${GITHUB_REF_NAME}"
+            echo "Created release $TAG"
+          fi

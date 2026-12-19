@@ -18,6 +18,24 @@ android {
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
     }
 
+    // 固定正式签名（本地与 CI 共用同一 keystore）
+    signingConfigs {
+        release {
+            storeFile file('keystore/wuwa-release.jks')
+            storePassword 'wuwa2026'
+            keyAlias 'wuwa'
+            keyPassword 'wuwa2026'
+        }
+    }
+
+    buildTypes {
+        release {
+            signingConfig signingConfigs.release
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+        }
+    }
+
     buildFeatures {
         compose true
     }
