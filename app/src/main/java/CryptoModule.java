@@ -39,7 +39,7 @@ import io.github.libxposed.api.XposedModule;
  * 3. 关键路径打 log（TAG=WuwaCrypto），adb logcat -s WuwaCrypto 可看到
  *    callingUid / moduleUid / token 的真实值。
  */
-public class WuwaCryptoModule extends XposedModule {
+public class CryptoModule extends XposedModule {
 
     private static final String TAG = "WuwaCrypto";
 
@@ -55,7 +55,7 @@ public class WuwaCryptoModule extends XposedModule {
 
     /** 接口指纹：改动 AIDL 时同步改这里，用于确认 SystemUI 侧加载的 dex 版本。 */
     private static final String INTERFACE_FINGERPRINT =
-            "IPinCryptoService v2 [encryptPin=1,decryptPin=2,keyStrength=3]";
+            "IPinCryptoService v2 [encryptPin=1,decryptPin=2]";
 
     private IPinCryptoService.Stub cryptoStub;
 
@@ -84,8 +84,6 @@ public class WuwaCryptoModule extends XposedModule {
     @SuppressLint("UnspecifiedRegisterReceiverFlag")
     private void initInSystemUi(Context context) {
         log(Log.INFO, TAG, "initInSystemUi: hook 生效，注册 AIDL 握手广播");
-        // 注入共享 prefs，供 PinCrypto 持久化密钥真实落点（StrongBox / TEE）
-        PinCrypto.setPrefs(getRemotePreferences(PREF_GROUP), context);
         initCryptoStub(context);
 
         // AIDL 握手广播：只回传 Binder，不传密码
@@ -132,9 +130,9 @@ public class WuwaCryptoModule extends XposedModule {
             public String encryptPin(String token, String pin) throws RemoteException {
                 try {
                     checkCaller(context, token);
-                    String cipher = PinCrypto.encryptToText(pin);
+                    String cipher = PinCrypto.encrypt(pin);
                     if (cipher == null || cipher.isEmpty()) {
-                        throw new IllegalStateException("encryptToText returned empty");
+                        throw new IllegalStateException("encrypt returned empty");
                     }
                     log(Log.INFO, TAG, "encryptPin ok, cipherLen=" + cipher.length());
                     return cipher;
@@ -154,19 +152,6 @@ public class WuwaCryptoModule extends XposedModule {
                 } catch (Exception e) {
                     log(Log.ERROR, TAG, "decryptPin failed: " + e, e);
                     throw new RemoteException("decrypt failed: " + e);
-                }
-            }
-
-            @Override
-            public String keyStrength(String token) throws RemoteException {
-                try {
-                    checkCaller(context, token);
-                    String label = PinCrypto.keyStrengthLabel();
-                    log(Log.INFO, TAG, "keyStrength ok: " + label);
-                    return label;
-                } catch (Exception e) {
-                    log(Log.ERROR, TAG, "keyStrength failed: " + e, e);
-                    throw new RemoteException("keyStrength failed: " + e);
                 }
             }
         };

@@ -26,7 +26,7 @@
         </activity>
 
         <service
-            android:name=".WuwaAccessibilityService"
+            android:name=".A11yService"
             android:exported="true"
             android:label="@string/accessibility_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">

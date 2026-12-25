@@ -54,7 +54,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : ComponentActivity() {
 
-    // 与 WuwaCryptoModule 保持一致
+    // 与 CryptoModule 保持一致
     private val actionBindCrypto = "com.wuwa.helper.ACTION_BIND_CRYPTO"
     private val extraToken = "token"
     private val extraReceiver = "receiver"
@@ -63,6 +63,7 @@ class MainActivity : ComponentActivity() {
     private val prefGroup = "wuwa_secure"
     private val systemUiPackage = "com.android.systemui"
     private val cryptoTimeoutMs = 5000L
+    private val captureDelayMs = 5000L
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -72,7 +73,6 @@ class MainActivity : ComponentActivity() {
 
     // Compose 状态：由 Activity 持有，通过 mutableStateOf 驱动 UI
     private val frameworkReady = mutableStateOf(false)
-    private val strengthLabel = mutableStateOf("未知")
     private val hasCipher = mutableStateOf(false)
 
     private val requestStorage = registerForActivityResult(
@@ -111,18 +111,26 @@ class MainActivity : ComponentActivity() {
             }
         })
 
+        val versionName = try {
+            packageManager.getPackageInfo(packageName, 0).versionName ?: ""
+        } catch (e: Exception) {
+            ""
+        }
+
         setContent {
             ComposeEmptyActivityTheme {
                 Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
                     MainScreen(
                         modifier = Modifier.padding(innerPadding),
+                        versionName = versionName,
                         frameworkReady = frameworkReady.value,
-                        strengthLabel = strengthLabel.value,
                         hasCipher = hasCipher.value,
                         onEncrypt = { pin -> encryptPin(pin) },
                         onDecrypt = { decryptPin() },
                         onClear = { clearSavedPin() },
-                        onCapture = { captureAndSave() }
+                        onAutoUnlock = { autoUnlock() },
+                        onCapture = { captureAndSave() },
+                        onLocateWuwa = { locateWuwa() }
                     )
                 }
             }
@@ -152,9 +160,6 @@ class MainActivity : ComponentActivity() {
                 if (!done.compareAndSet(false, true)) return
                 val binder: IBinder? = resultData?.getBinder(extraBinder)
                 cryptoService = binder?.let { IPinCryptoService.Stub.asInterface(it) }
-                if (cryptoService != null) {
-                    queryStrength()
-                }
             }
         }
         val intent = Intent(actionBindCrypto).apply {
@@ -168,20 +173,6 @@ class MainActivity : ComponentActivity() {
                 cryptoService = null
             }
         }, cryptoTimeoutMs)
-    }
-
-    /** 查询当前密钥实际安全级别（TEE / StrongBox），更新 UI。 */
-    private fun queryStrength() {
-        val svc = cryptoService ?: return
-        val token = controlToken ?: return
-        Thread {
-            try {
-                val label = svc.keyStrength(token)
-                runOnUiThread { strengthLabel.value = label ?: "未知" }
-            } catch (e: Exception) {
-                runOnUiThread { strengthLabel.value = "查询失败" }
-            }
-        }.start()
     }
 
     private fun refreshCipherState() {
@@ -213,7 +204,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** 加密：明文经 AIDL 传到 SystemUI 加密，密文存 RemotePreferences。返回（安全级别, 密文或错误）。 */
+    /** 加密：明文经 AIDL 传到 SystemUI 加密，密文存 RemotePreferences。返回（状态, 详情）。 */
     private fun encryptPin(pin: String): Pair<String, String> {
         if (pin.isEmpty()) return "错误" to "密码不能为空"
         val svc = cryptoService ?: return "未就绪" to "LSPosed 模块未激活或 SystemUI 未注入，请检查模块作用域"
@@ -223,37 +214,64 @@ class MainActivity : ComponentActivity() {
             if (cipher.isNullOrEmpty()) return "加密失败" to "加密返回为空"
             securePrefs()?.edit()?.putString("pin_cipher", cipher)?.commit()
             hasCipher.value = true
-            val label = try { svc.keyStrength(token) } catch (e: Exception) { strengthLabel.value }
-            val safeLabel: String = label ?: "未知"
-            strengthLabel.value = safeLabel
-            Pair(safeLabel, cipher)
+            "成功" to "密文已保存到本地（密钥归属 SystemUI）。"
         } catch (e: Exception) {
             "加密失败" to (e.message ?: "未知错误")
         }
     }
 
-    /** 解密：密文经 AIDL 传到 SystemUI 解密，明文仅内存返回用于弹窗。 */
-    private fun decryptPin(): String {
+    /** 解密本地保存的密文：成功返回 (明文, null)，失败返回 (null, 原因)。 */
+    private fun decryptPinPlain(): Pair<String?, String?> {
         val cipher = securePrefs()?.getString("pin_cipher", null)
-        if (cipher.isNullOrEmpty()) return "尚未保存加密密码，请先输入数字并加密"
-        val svc = cryptoService ?: return "LSPosed 模块未就绪，无法解密"
-        val token = controlToken ?: return "控制令牌未初始化"
+        if (cipher.isNullOrEmpty()) return null to "尚未保存加密密码，请先输入数字并加密"
+        val svc = cryptoService ?: return null to "LSPosed 模块未就绪，无法解密"
+        val token = controlToken ?: return null to "控制令牌未初始化"
         return try {
             val plain = svc.decryptPin(token, cipher)
-            if (plain.isNullOrEmpty()) "解密失败：密文无效或密钥已变更" else plain
+            if (plain.isNullOrEmpty()) null to "解密失败：密文无效或密钥已变更" else plain to null
         } catch (e: Exception) {
-            "解密失败：${e.message}"
+            null to "解密失败：${e.message}"
         }
     }
 
-    /** 抓取语义树并导出（调试用，保持不动）。 */
-    private fun captureAndSave() {
-        val service = WuwaAccessibilityService.instance
+    /** 解密：密文经 AIDL 传到 SystemUI 解密，明文仅内存返回用于弹窗。 */
+    private fun decryptPin(): String {
+        val (plain, error) = decryptPinPlain()
+        return plain ?: error ?: "解密失败"
+    }
+
+    /** 5 秒后在锁屏数字键盘上自动输入本地密码解锁。 */
+    private fun autoUnlock() {
+        val service = A11yService.instance
         if (service == null) {
             Toast.makeText(this, "无障碍服务未启用，请先在系统设置中开启", Toast.LENGTH_SHORT).show()
             return
         }
-        val text = service.captureTreeText()
+        val (plain, error) = decryptPinPlain()
+        if (plain == null) {
+            Toast.makeText(this, "无法自动解锁：${error ?: "解密失败"}", Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(this, "5 秒后自动输入密码，请先锁屏", Toast.LENGTH_LONG).show()
+        service.unlockWithPin(plain, 5000L)
+    }
+
+    /** 抓取语义树并导出：点击后延迟 5 秒再抓取，留出切换到目标应用的时间。 */
+    private fun captureAndSave() {
+        val service = A11yService.instance
+        if (service == null) {
+            Toast.makeText(this, "无障碍服务未启用，请先在系统设置中开启", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "5 秒后抓取语义树，请切换到目标应用", Toast.LENGTH_LONG).show()
+        mainHandler.postDelayed({
+            if (isFinishing || isDestroyed) return@postDelayed
+            exportTree(service.captureTreeText())
+        }, captureDelayMs)
+    }
+
+    /** 把语义树文本写入 Download/WuwaHelper 并提示结果。 */
+    private fun exportTree(text: String) {
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.getDefault()).format(Date())
         val fileName = "wuwa_a11y_tree_$stamp.txt"
         val subDir = "${Environment.DIRECTORY_DOWNLOADS}/WuwaHelper"
@@ -279,18 +297,31 @@ class MainActivity : ComponentActivity() {
         val msg = if (ok) "已导出到 Download/WuwaHelper/$fileName" else "导出失败：无法写入文件"
         Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
     }
+
+    /** 触发桌面「鸣潮」自动定位；留 5 秒返回桌面。 */
+    private fun locateWuwa() {
+        val service = A11yService.instance
+        if (service == null) {
+            Toast.makeText(this, "无障碍服务未启用，请先在系统设置中开启", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "5 秒后开始定位，请返回桌面", Toast.LENGTH_LONG).show()
+        service.locateAndLaunchWuwa(5000L)
+    }
 }
 
 @Composable
 fun MainScreen(
     modifier: Modifier = Modifier,
+    versionName: String,
     frameworkReady: Boolean,
-    strengthLabel: String,
     hasCipher: Boolean,
     onEncrypt: (String) -> Pair<String, String>,
     onDecrypt: () -> String,
     onClear: () -> String,
-    onCapture: () -> Unit
+    onAutoUnlock: () -> Unit,
+    onCapture: () -> Unit,
+    onLocateWuwa: () -> Unit
 ) {
     var pin by remember { mutableStateOf("") }
     var dialogTitle by remember { mutableStateOf("") }
@@ -304,6 +335,10 @@ fun MainScreen(
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Text("本地密码加密（AES-256-GCM / SystemUI Keystore）")
+        Text(
+            text = "版本 v$versionName",
+            modifier = Modifier.padding(top = 2.dp)
+        )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
             text = if (frameworkReady) "模块已激活" else "模块未激活：请在 LSPosed 中启用并勾选「系统界面」后重启",
@@ -327,11 +362,9 @@ fun MainScreen(
         Button(
             onClick = {
                 val (label, detail) = onEncrypt(pin)
-                dialogTitle = label
-                dialogBody = when (label) {
-                    "错误", "加密失败", "未就绪" -> detail
-                    else -> "加密方式：$label\n密文已保存到本地（密钥归属 SystemUI）。"
-                }
+                if (label == "成功") pin = ""
+                dialogTitle = if (label == "成功") "加密保存" else label
+                dialogBody = detail
                 showDialog = true
             },
             modifier = Modifier.fillMaxWidth(),
@@ -357,6 +390,16 @@ fun MainScreen(
         Spacer(modifier = Modifier.height(8.dp))
 
         Button(
+            onClick = onAutoUnlock,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = frameworkReady && hasCipher
+        ) {
+            Text("5 秒后自动解密并解锁")
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
+
+        Button(
             onClick = { confirmClear = true },
             modifier = Modifier.fillMaxWidth(),
             enabled = frameworkReady && hasCipher
@@ -366,14 +409,16 @@ fun MainScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
-        Text(text = "当前加密方式：$strengthLabel")
-
         Spacer(modifier = Modifier.height(24.dp))
         HorizontalDivider()
         Spacer(modifier = Modifier.height(24.dp))
 
         Button(onClick = onCapture, modifier = Modifier.fillMaxWidth()) {
             Text("抓取语义树并导出到内部存储")
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Button(onClick = onLocateWuwa, modifier = Modifier.fillMaxWidth()) {
+            Text("定位桌面「鸣潮」并启动")
         }
         Spacer(modifier = Modifier.height(12.dp))
         Text(

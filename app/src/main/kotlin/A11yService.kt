@@ -4,10 +4,15 @@ import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
+import android.widget.Toast
+import com.wuwa.helper.core.LauncherNavigator
+import com.wuwa.helper.core.LockScreenKeypad
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -18,17 +23,17 @@ import java.util.Locale
  * 在系统「设置 -> 无障碍」中启用后即可获得无障碍权限，
  * 用于界面监听、语义树抓取与手势自动化操作。不含调试脚本或抽象命名通道。
  */
-class WuwaAccessibilityService : AccessibilityService() {
+class A11yService : AccessibilityService() {
 
     companion object {
-        private const val TAG = "WuwaAccessibilityService"
+        private const val TAG = "A11yService"
 
         /** 递归深度上限，防止异常界面导致栈溢出。 */
         private const val MAX_DEPTH = 50
 
         /** 当前已连接的服务实例，未启用时为 null。 */
         @Volatile
-        var instance: WuwaAccessibilityService? = null
+        var instance: A11yService? = null
             private set
 
         /** 服务是否已连接（无障碍权限是否已开启）。 */
@@ -130,5 +135,63 @@ class WuwaAccessibilityService : AccessibilityService() {
             override fun onCompleted(gestureDescription: GestureDescription?) = onResult(true)
             override fun onCancelled(gestureDescription: GestureDescription?) = onResult(false)
         }, null)
+    }
+
+    /**
+     * 定位桌面「鸣潮」图标并启动：自动判断当前页、左右滑动、计算中心坐标、导出并点击。
+     * @param delayMs 启动前的等待时间，留出返回桌面的时间；默认 0
+     */
+    fun locateAndLaunchWuwa(delayMs: Long = 0L) {
+        val uiHandler = Handler(Looper.getMainLooper())
+        uiHandler.postDelayed({
+            LauncherNavigator.locateAndLaunch(
+                this,
+                LauncherNavigator.defaultExportDir(),
+                object : LauncherNavigator.Callback {
+                    override fun onSuccess(result: LauncherNavigator.Result) {
+                        val msg = "已定位「鸣潮」：第 ${result.targetPage} 页，" +
+                            "中心 (${result.centerX}, ${result.centerY})，" +
+                            "已导出到 Download/WuwaHelper"
+                        uiHandler.post {
+                            Toast.makeText(this@A11yService, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+
+                    override fun onFailure(reason: String) {
+                        uiHandler.post {
+                            Toast.makeText(this@A11yService, "定位失败：$reason", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            )
+        }, delayMs)
+    }
+
+    /**
+     * 延迟后在锁屏数字键盘上自动输入密码解锁。
+     * 坐标在触发时从当前锁屏语义树的 bounds 动态计算，不含硬编码。
+     *
+     * @param pin 明文数字密码（仅内存传递）
+     * @param delayMs 开始前的等待时间，留出锁屏时间
+     */
+    fun unlockWithPin(pin: String, delayMs: Long = 0L) {
+        val uiHandler = Handler(Looper.getMainLooper())
+        LockScreenKeypad.enterPin(this, pin, delayMs, object : LockScreenKeypad.Callback {
+            override fun onSuccess(plan: LockScreenKeypad.Plan) {
+                uiHandler.post {
+                    Toast.makeText(
+                        this@A11yService,
+                        "已自动输入 ${plan.taps.size} 位密码",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+
+            override fun onFailure(reason: String) {
+                uiHandler.post {
+                    Toast.makeText(this@A11yService, "自动解锁失败：$reason", Toast.LENGTH_LONG).show()
+                }
+            }
+        })
     }
 }
